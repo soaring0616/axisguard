@@ -11,19 +11,20 @@ import sys
 import threading
 import typing
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
 from fnmatch import fnmatchcase
 from typing import (
     Any,
+    Generic,
     TypeVar,
 )
 
-from . import baseline
+from . import baseline, numerics
 from .matching import Pending, match, observed_values, settle
-from .report import DRIFT, MISMATCH, AxisError, AxisWarning, Finding, Report
+from .report import DRIFT, MISMATCH, NUMERIC, AxisError, AxisWarning, Finding, Report
 from .spec import Bindings, Spec, SpecError
 from .spec import spec as make_spec
 from .tensor import Signature, is_tensor, leaves, signature
@@ -33,7 +34,7 @@ T = TypeVar("T")
 Action = str | Callable[[Finding], None]
 
 ACTIONS = ("raise", "warn", "log", "record")
-CACHE_LIMIT = 512
+CACHE_LIMIT = 8192
 
 log = logging.getLogger("axisguard")
 _scope: ContextVar[Bindings | None] = ContextVar("axisguard_scope", default=None)
@@ -44,7 +45,8 @@ _PACKAGE = os.path.dirname(os.path.abspath(__file__))
 class Guard:
     """Holds the configuration, the baseline and the findings.
 
-    ``on_mismatch`` covers mismatches and conflicts, ``on_drift`` covers drift.
+    ``on_mismatch`` covers mismatches and conflicts, ``on_drift`` covers drift and
+    ``on_numeric`` covers numerical errors over their limit.
     Each is "raise", "warn", "log", "record" or a function taking a Finding.
     "warn" and "log" speak once per distinct problem; the others act each time.
 
@@ -57,12 +59,14 @@ class Guard:
         *,
         on_mismatch: Action = "raise",
         on_drift: Action = "warn",
+        on_numeric: Action = "warn",
         warmup: int = 1,
         every: int = 1,
         enabled: bool = True,
     ) -> None:
         self.on_mismatch: Action = "raise"
         self.on_drift: Action = "warn"
+        self.on_numeric: Action = "warn"
         self.warmup = 1
         self.every = 1
         self.enabled = enabled
@@ -72,7 +76,13 @@ class Guard:
         self._ticks: dict[str, int] = {}
         # Signatures already known to be clean. Everything here is safe to skip.
         self._clean: dict[Any, Any] = {}
-        self.configure(on_mismatch=on_mismatch, on_drift=on_drift, warmup=warmup, every=every)
+        self.configure(
+            on_mismatch=on_mismatch,
+            on_drift=on_drift,
+            on_numeric=on_numeric,
+            warmup=warmup,
+            every=every,
+        )
 
     # -- configuration -----------------------------------------------------
 
@@ -81,12 +91,13 @@ class Guard:
         *,
         on_mismatch: Action | None = None,
         on_drift: Action | None = None,
+        on_numeric: Action | None = None,
         warmup: int | None = None,
         every: int | None = None,
         enabled: bool | None = None,
     ) -> None:
         """Change settings; anything left out keeps its value."""
-        for action in (on_mismatch, on_drift):
+        for action in (on_mismatch, on_drift, on_numeric):
             if action is not None and not callable(action) and action not in ACTIONS:
                 raise ValueError(f"action must be one of {ACTIONS} or a function, got {action!r}")
         for name, number in (("warmup", warmup), ("every", every)):
@@ -96,6 +107,8 @@ class Guard:
             self.on_mismatch = on_mismatch
         if on_drift is not None:
             self.on_drift = on_drift
+        if on_numeric is not None:
+            self.on_numeric = on_numeric
         if warmup is not None:
             self.warmup = warmup
         if every is not None:
@@ -115,7 +128,7 @@ class Guard:
     @contextmanager
     def _fresh(self) -> Iterator[None]:
         """Run with empty state and strict defaults, then put everything back."""
-        blank = vars(Guard(on_drift="record"))
+        blank = vars(Guard(on_drift="record", on_numeric="raise"))
         del blank["_lock"]
         with self._lock:
             before = {name: getattr(self, name) for name in blank}
@@ -169,12 +182,15 @@ class Guard:
 
     # -- entry points ------------------------------------------------------
 
-    def observe(self, tensor: T, name: str) -> T:
-        """Watch a tensor for drift, with no declared spec. Returns the tensor."""
+    def observe(self, tensor: T, name: str, varying: Sequence[int] = ()) -> T:
+        """Watch a tensor for drift, with no declared spec. Returns the tensor.
+
+        ``varying`` lists axes, by position, that are expected to vary.
+        """
         if self.enabled and self._due(name):
             if not is_tensor(tensor):
                 raise TypeError(f"observe() needs a tensor, got {type(tensor).__name__}")
-            self._observe(name, signature(tensor))
+            self._observe(name, signature(tensor), varying)
         return tensor
 
     def check(self, tensor: T, spec: str | Spec, name: str | None = None) -> T:
@@ -185,10 +201,7 @@ class Guard:
         if not self.enabled:
             return tensor
         if name is None:
-            frame = sys._getframe(1)
-            while frame.f_back is not None and _is_own(frame.f_code.co_filename):
-                frame = frame.f_back
-            name = f"{os.path.basename(frame.f_code.co_filename)}:{frame.f_lineno}"
+            name = _caller()
         if not self._due(name):
             return tensor
         parsed = _as_spec(spec)
@@ -220,12 +233,16 @@ class Guard:
         return lambda f: self._wrap(f, specs)
 
     def watch(
-        self, module: Any, name: str = "model", include: None | str | Sequence[str] = None
+        self,
+        module: Any,
+        name: str = "model",
+        include: None | str | Sequence[str] = None,
+        varying: Sequence[int] = (),
     ) -> Watch:
         """Observe the inputs and outputs of every submodule of a torch module.
 
         ``include`` limits this to submodule names matching a glob pattern; the
-        root module's name is "". Use the result as a context manager or call
+        root module's name is "". ``varying=(0,)`` accepts any batch size. Use the result as a context manager or call
         its ``remove()``.
         """
         patterns = [include] if isinstance(include, str) else include
@@ -233,39 +250,216 @@ class Guard:
         for path, sub in module.named_modules():
             if patterns is not None and not any(fnmatchcase(path, p) for p in patterns):
                 continue
-            hook = self._hook(f"{name}.{path}" if path else name)
+            hook = self._hook(f"{name}.{path}" if path else name, varying)
             handles.append(sub.register_forward_hook(hook, with_kwargs=True))
         if not handles:
             raise ValueError(f"no submodule matches {include!r}")
         return Watch(handles)
 
+    def batches(
+        self, loader: Iterable[T], name: str = "batch", varying: Sequence[int] = (0,)
+    ) -> Batches[T]:
+        """Wrap a DataLoader, or any iterable of batches, to observe what it yields.
+
+        The first axis may vary by default, since the last batch is often short.
+        """
+        return Batches(self, loader, name, varying)
+
+    # -- numerical checks --------------------------------------------------
+    #
+    # Each returns the errors it measured, or {} when the guard is off or this
+    # call was not sampled. ``tol`` limits rounding error and defaults to what
+    # the dtype and size explain. ``max_error`` limits a relative approximation
+    # error and has no default: without it the error is recorded and watched for
+    # drift. ``every`` overrides the guard's own sampling.
+
+    def check_svd(
+        self,
+        a: Any,
+        u: Any,
+        s: Any,
+        vh: Any,
+        *,
+        max_error: float | None = None,
+        tol: float | None = None,
+        name: str | None = None,
+        every: int | None = None,
+        probes: int = numerics.PROBES,
+    ) -> dict[str, float]:
+        """Check ``a = u @ diag(s) @ vh``, full or truncated.
+
+        Orthogonality and the residual of the kept singular triplets are held to
+        ``tol`` even when truncated. An approximate algorithm, such as a
+        randomized SVD, needs a larger ``tol``. ``probes=0`` computes the errors
+        exactly instead of estimating them.
+        """
+        return self._numeric(name, every, lambda: numerics.svd(a, u, s, vh, max_error, tol, probes))
+
+    def check_qr(
+        self,
+        a: Any,
+        q: Any,
+        r: Any,
+        *,
+        tol: float | None = None,
+        name: str | None = None,
+        every: int | None = None,
+        probes: int = numerics.PROBES,
+    ) -> dict[str, float]:
+        """Check that ``a = q @ r`` and that ``q`` has orthonormal columns."""
+        return self._numeric(name, every, lambda: numerics.qr(a, q, r, tol, probes))
+
+    def check_cp(
+        self,
+        a: Any,
+        weights: Any,
+        factors: Sequence[Any],
+        *,
+        max_error: float | None = None,
+        name: str | None = None,
+        every: int | None = None,
+    ) -> dict[str, float]:
+        """Check a CP decomposition: one (size, rank) factor per axis; weights may be None."""
+        return self._numeric(name, every, lambda: numerics.cp(a, weights, factors, max_error))
+
+    def check_tucker(
+        self,
+        a: Any,
+        core: Any,
+        factors: Sequence[Any],
+        *,
+        max_error: float | None = None,
+        name: str | None = None,
+        every: int | None = None,
+    ) -> dict[str, float]:
+        """Check a Tucker decomposition: a core and one (size, rank) factor per axis."""
+        return self._numeric(name, every, lambda: numerics.tucker(a, core, factors, max_error))
+
+    def check_close(
+        self,
+        actual: Any,
+        expected: Any,
+        *,
+        max_error: float | None = None,
+        name: str | None = None,
+        every: int | None = None,
+    ) -> dict[str, float]:
+        """Measure ``|actual - expected| / |expected|``, for any other reconstruction."""
+        return self._numeric(name, every, lambda: numerics.close(actual, expected, max_error))
+
+    def check_prob(
+        self,
+        p: Any,
+        axis: int = -1,
+        *,
+        log: bool = False,
+        tol: float | None = None,
+        name: str | None = None,
+        every: int | None = None,
+    ) -> dict[str, float]:
+        """Check that ``p`` (or ``exp(p)`` with ``log``) sums to 1 and is not negative."""
+        return self._numeric(name, every, lambda: numerics.prob(p, axis, log, tol))
+
+    def check_cov(
+        self,
+        c: Any,
+        *,
+        tol: float | None = None,
+        name: str | None = None,
+        every: int | None = None,
+    ) -> dict[str, float]:
+        """Check that ``c`` is symmetric and positive semidefinite. Costs an eigvalsh."""
+        return self._numeric(name, every, lambda: numerics.cov(c, tol))
+
+    def compare(
+        self,
+        reference: Callable[..., Any],
+        candidate: Callable[..., Any],
+        *args: Any,
+        max_error: float | None = None,
+        name: str | None = None,
+        every: int | None = None,
+        **kwargs: Any,
+    ) -> dict[str, float]:
+        """Run two versions of a model on the same input and compare their outputs.
+
+        This is how to learn what a weight error means in practice. ``args`` and
+        ``kwargs`` go to both; every tensor in the outputs is compared.
+        """
+
+        def measure() -> list[numerics.Measure]:
+            want = dict(leaves(reference(*args, **kwargs)))
+            got = dict(leaves(candidate(*args, **kwargs)))
+            if want.keys() != got.keys() or not want:
+                raise ValueError(f"outputs differ in structure: {list(want)} and {list(got)}")
+            return [
+                replace(m, key=m.key + path)
+                for path in want
+                for m in numerics.close(got[path], want[path], max_error)
+            ]
+
+        return self._numeric(name, every, measure)
+
+    def _numeric(
+        self, name: str | None, every: int | None, measure: Callable[[], list[numerics.Measure]]
+    ) -> dict[str, float]:
+        if not self.enabled:
+            return {}
+        site_name = name or _caller()
+        if not self._due(site_name, every):
+            return {}
+        measures = measure()
+        findings: list[Finding] = []
+        with self._lock:
+            site = self._sites.setdefault(site_name, baseline.Site(learning=self.warmup))
+            site.calls += 1
+            for m in measures:
+                if m.value != m.value:  # NaN
+                    text = f"{m.key.removeprefix('finite ')} has NaN or Inf"
+                    findings.append(Finding(NUMERIC, site_name, m.key, "finite", "nan", text))
+                elif m.limit is not None and m.value > m.limit:
+                    text = f"{m.key} is {m.value:.2g}, over the limit of {m.limit:.2g}"
+                    findings.append(Finding(NUMERIC, site_name, m.key, m.limit, m.value, text))
+                else:
+                    drift = site.observe_error(site_name, m.key, m.value, m.floor, self.warmup)
+                    if drift is not None:
+                        findings.append(drift)
+        self._emit(findings)
+        return {m.key: m.value for m in measures}
+
     # -- internals ---------------------------------------------------------
 
-    def _hook(self, site: str) -> Callable[..., None]:
+    def _hook(self, site: str, varying: Sequence[int]) -> Callable[..., None]:
         def hook(_module: Any, args: Any, kwargs: Any, output: Any) -> None:
             if not self.enabled or not self._due(site):
                 return
             for root, value in (("in", args), ("in", kwargs), ("out", output)):
-                for path, tensor in leaves(value):
-                    self._observe(f"{site}:{root}{path}", signature(tensor))
+                self._observe_all(value, f"{site}:{root}", varying)
 
         return hook
 
-    def _due(self, site: str) -> bool:
-        if self.every == 1:
+    def _due(self, site: str, every: int | None = None) -> bool:
+        every = self.every if every is None else every
+        if every < 1:
+            raise ValueError(f"every must be at least 1, got {every}")
+        if every == 1:
             return True
         with self._lock:
             tick = self._ticks.get(site, 0)
             self._ticks[site] = tick + 1
-        return tick % self.every == 0
+        return tick % every == 0
 
-    def _observe(self, site: str, sig: Signature) -> None:
+    def _observe_all(self, value: Any, site: str, varying: Sequence[int]) -> None:
+        for path, tensor in leaves(value):
+            self._observe(site + path, signature(tensor), varying)
+
+    def _observe(self, site: str, sig: Signature, varying: Sequence[int] = ()) -> None:
         key = (site, sig)
         known = self._clean.get(key)
         if known is not None:
             known.calls += 1
             return
-        self._emit(self._learn([(site, None, sig)], {}))
+        self._emit(self._learn([(site, None, sig)], {}, varying))
 
     def _match(
         self, site: str, spec: Spec, value: Any, bindings: Bindings, pending: list[Pending]
@@ -281,7 +475,10 @@ class Guard:
         return match(site, spec, sig, bindings, pending), [(site, spec, sig)]
 
     def _learn(
-        self, seen: Sequence[tuple[str, Spec | None, Signature]], bindings: Bindings
+        self,
+        seen: Sequence[tuple[str, Spec | None, Signature]],
+        bindings: Bindings,
+        varying: Sequence[int] = (),
     ) -> list[Finding]:
         """Compare valid tensors with the baseline, and update it."""
         findings: list[Finding] = []
@@ -291,7 +488,8 @@ class Guard:
                 if site is None:
                     site = self._sites[name] = baseline.Site(learning=self.warmup)
                 site.calls += 1
-                drift = site.observe(name, sig[0], observed_values(name, spec, sig, bindings))
+                values = observed_values(name, spec, sig, bindings, varying)
+                drift = site.observe(name, sig[0], values)
                 findings += drift
                 if spec is None and not drift and site.learning == 0:
                     self._remember((name, sig), site)
@@ -322,8 +520,9 @@ class Guard:
                     old.expected, old.observed = finding.expected, finding.observed
                     old.message, old.hint = finding.message, finding.hint
         fatal = []
+        actions = {DRIFT: self.on_drift, NUMERIC: self.on_numeric}
         for finding in findings:
-            action = self.on_drift if finding.kind == DRIFT else self.on_mismatch
+            action = actions.get(finding.kind, self.on_mismatch)
             if callable(action):
                 action(finding)
             elif action == "raise":
@@ -474,6 +673,36 @@ class Watch:
         self.remove()
 
 
+class Batches(Generic[T]):
+    """An iterable of batches that is observed while it is read.
+
+    Everything else, such as ``len()`` and ``dataset``, comes from the loader.
+    """
+
+    def __init__(
+        self, owner: Guard, loader: Iterable[T], name: str, varying: Sequence[int]
+    ) -> None:
+        self._owner = owner
+        self._loader = loader
+        self._name = name
+        self._varying = varying
+
+    def __iter__(self) -> Iterator[T]:
+        owner = self._owner
+        for batch in self._loader:
+            if owner.enabled and owner._due(self._name):
+                owner._observe_all(batch, self._name, self._varying)
+            yield batch
+
+    def __len__(self) -> int:
+        return len(self._loader)  # type: ignore[arg-type]
+
+    def __getattr__(self, attribute: str) -> Any:
+        if attribute.startswith("__") or attribute == "_loader":  # copying and pickling
+            raise AttributeError(attribute)
+        return getattr(self._loader, attribute)
+
+
 def _as_spec(value: str | Spec) -> Spec:
     return value if isinstance(value, Spec) else make_spec(value)
 
@@ -597,8 +826,16 @@ def _spec_from_hint(hint: Any) -> Spec | None:
     return None
 
 
+def _caller() -> str:
+    """file:line of the nearest frame outside this package."""
+    frame = sys._getframe(1)
+    while frame.f_back is not None and _is_own(frame.f_code.co_filename):
+        frame = frame.f_back
+    return f"{os.path.basename(frame.f_code.co_filename)}:{frame.f_lineno}"
+
+
 def _is_own(filename: str) -> bool:
-    return os.path.dirname(os.path.abspath(filename)) == _PACKAGE
+    return os.path.abspath(filename).startswith(_PACKAGE + os.sep)
 
 
 def _stacklevel() -> int:

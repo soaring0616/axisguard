@@ -50,3 +50,12 @@ target-version = "py310"
 [tool.mypy]
 files = ["src"]
 strict = true
+
+[[tool.mypy.overrides]]
+module = ["lightning.*", "pytorch_lightning.*", "transformers.*"]
+ignore_missing_imports = true
+follow_imports = "skip"
+
+[[tool.mypy.overrides]]
+module = "axisguard.integrations.*"
+disallow_subclassing_any = false

@@ -10,6 +10,7 @@ from typing import Any
 DRIFT = "drift"
 MISMATCH = "mismatch"
 CONFLICT = "conflict"
+NUMERIC = "numeric"
 
 
 @dataclass

@@ -52,22 +52,26 @@ jobs:
           - name: torch latest
             python: "3.13"
             install: torch --index-url https://download.pytorch.org/whl/cpu
-            tests: tests/test_torch.py
+            tests: tests/test_torch.py tests/test_numerics.py
           - name: torch 2.0 (oldest supported)
             python: "3.10"
             install: "'torch==2.0.*' 'numpy<2' --extra-index-url https://download.pytorch.org/whl/cpu"
-            tests: tests/test_torch.py
+            tests: tests/test_torch.py tests/test_numerics.py
           - name: jax latest
             python: "3.13"
             install: jax
-            tests: tests/test_jax.py
+            tests: tests/test_jax.py tests/test_numerics.py
+          - name: lightning and transformers latest
+            python: "3.13"
+            install: torch lightning transformers accelerate --extra-index-url https://download.pytorch.org/whl/cpu
+            tests: tests/test_integrations.py
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
       - run: pip install ${{ matrix.install }}
-      - run: pip install -e . pytest
+      - run: pip install -e . pytest numpy
       # -rs shows skips: a skipped file here would mean the framework is missing.
       - run: pytest -rs ${{ matrix.tests }}
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from itertools import permutations
 from typing import Any
 
@@ -138,19 +139,24 @@ def _transpose_hint(spec: Spec, shape: tuple[int, ...], bindings: Bindings) -> s
 
 
 def observed_values(
-    site: str, spec: Spec | None, sig: Signature, bindings: Bindings
+    site: str,
+    spec: Spec | None,
+    sig: Signature,
+    bindings: Bindings,
+    varying: Sequence[int] = (),
 ) -> dict[str, tuple[Any, bool]]:
     """The fields to compare with the baseline, as field -> (value, may it vary).
 
     A named axis belongs to the site that bound it. Other sites in the same call
     are known to agree, so tracking it there too would only repeat the drift.
+    Without a spec, ``varying`` lists the positions of axes that may vary.
     """
     shape, raw_dtype, raw_device = sig
     out: dict[str, tuple[Any, bool]] = {}
     if spec is None:
         out["rank"] = (len(shape), False)
         for i, size in enumerate(shape):
-            out[f"axis{i}"] = (int(size), False)
+            out[f"axis{i}"] = (int(size), i in varying or i - len(shape) in varying)
     else:
         for axis, _, size in expand(spec, shape) or ():
             if axis.kind == "name" and bindings[axis.text][1] == site:

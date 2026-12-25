@@ -5,6 +5,7 @@ A runtime tensor boundary guard with low-overhead dependencies. It observes real
 - **Drift**: a tensor stopped looking like it did before. An axis, rank, dtype or device that had been constant changed between calls, or between two runs.
 - **Mismatch**: a tensor breaks its declared spec: wrong rank, size, dtype, device or structure.
 - **Conflict**: one named axis has two different sizes within a single call.
+- **Numeric**: a decomposition or a probability distribution is further off than it should be. Only where you ask for it.
 
 The core imports only the standard library. Anything with `.shape` and `.dtype` works; it is tested with NumPy, PyTorch (2.0 or later for `watch`) and JAX. Python 3.10 or later.
 
@@ -52,9 +53,49 @@ with ag.watch(model, include="layers.*"):  # inputs and outputs of torch submodu
     model(batch)
 
 print(ag.report())
+
+for batch in ag.batches(loader):  # what a DataLoader yields
+    ...
 ```
 
+`varying=(0,)` on `observe` and `watch` accepts any batch size; `batches` does so by default.
+
 The first observation of a site is its baseline. With `ag.configure(warmup=20)` it learns from 20, and whatever varies during those is treated as normal.
+
+## Check numerical error
+
+Shapes can all be right while the numbers have gone wrong.
+
+```python
+ag.check_svd(a, u, s, vh, max_error=0.01)  # full or truncated
+ag.check_qr(a, q, r)
+ag.check_cp(a, weights, factors, max_error=0.05)
+ag.check_tucker(a, core, factors, max_error=0.05)
+ag.check_close(rebuilt, a, max_error=0.05)  # any other reconstruction
+ag.check_prob(p, axis=-1)  # sums to 1, none negative; log=True for log p
+ag.check_cov(c)  # symmetric, positive semidefinite
+
+ag.compare(model, small_model, x, max_error=0.05)  # run both, compare the outputs
+```
+
+There are two kinds of error. **Rounding error** has a default limit, `tol`, taken from the dtype and size. **Approximation error**, such as from truncation, is intended, so it only has a limit if you give `max_error`; without one it is recorded. `check_svd` tells them apart: a truncated SVD with correct singular vectors passes, one with lost orthogonality does not. Randomized SVDs need a larger `tol`.
+
+How much approximation error is acceptable depends on the model, not on the number. In `examples/low_rank.py` one compressed weight, 25% off, changes the output by 3% on some inputs and 100% on others. Use `compare` on real inputs to choose `max_error`.
+
+Every check returns its errors as a dict. They are also saved in the baseline, and growing to 10 times the baseline is drift. NumPy, PyTorch and JAX are supported; in JAX, call these outside `jit`.
+
+These checks read values, so they cost arithmetic and make a GPU wait. Products of large matrices are estimated from 16 random vectors, typically within 20%; `probes=0` is exact. `every=100` checks one call in 100.
+
+## Training frameworks
+
+```python
+from axisguard.integrations.lightning import AxisGuardCallback  # or
+from axisguard.integrations.transformers import AxisGuardCallback
+
+Trainer(..., callbacks=[AxisGuardCallback(include="layers.*", save_to="train.json")])
+```
+
+It watches the model while training and ignores changes in batch size. `baseline="train.json"` compares with an earlier run. With Transformers, pass `varying=(0, 1)` if each batch is padded to its own length.
 
 ## Compare runs
 
@@ -103,15 +144,15 @@ Under `jit`, checks run while tracing and cost nothing afterwards. Tracers have 
 ag.configure(on_mismatch="raise", on_drift="warn", warmup=1, every=1)  # the defaults
 ```
 
-- Actions are `raise`, `warn`, `log`, `record` (only in `ag.report()`) or a function taking a `Finding`. `warn` and `log` speak once per distinct problem; `count` in the report has the total. `on_mismatch` also covers conflicts.
+- Actions are `raise`, `warn`, `log`, `record` (only in `ag.report()`) or a function taking a `Finding`. `warn` and `log` speak once per distinct problem; `count` in the report has the total. `on_mismatch` also covers conflicts, and `on_numeric` (default `warn`) covers numerical errors.
 - `every=100` checks one call in 100.
 - `ag.disabled()` is a context manager that turns everything off.
-- `AXISGUARD=off|raise|warn|log|record` and `AXISGUARD_DRIFT=raise|warn|log|record` set the starting values from the environment.
+- `AXISGUARD=off|raise|warn|log|record` and `AXISGUARD_DRIFT` / `AXISGUARD_NUMERIC=raise|warn|log|record` set the starting values from the environment.
 - `ag.Guard(...)` makes an independent guard with the same methods.
 
 ## Overhead
 
-Signatures already found clean are cached, so a repeated shape costs a lookup. Values are never read, so nothing waits on the GPU. On an Apple M5 with Python 3.12, `benchmarks/overhead.py` gives:
+Signatures already found clean are cached, so a repeated shape costs a lookup. Apart from the numerical checks, values are never read, so nothing waits on the GPU. On an Apple M5 with Python 3.12, `benchmarks/overhead.py` gives:
 
 | | Added per call |
 |---|---|
@@ -123,7 +164,7 @@ Signatures already found clean are cached, so a repeated shape costs a lookup. V
 
 ## Limits
 
-- Only shapes, dtypes and devices are checked, never values.
+- Values are only checked by the numerical checks you call.
 - Observation counts are approximate when several threads share a site.
 - An unknown device is not checked.
 - A parameter left at its default is not checked.
@@ -134,7 +175,7 @@ Signatures already found clean are cached, so a repeated shape costs a lookup. V
 pip install -e '.[dev]' && pytest && mypy && ruff check .
 ```
 
-The PyTorch and JAX tests are skipped when those are not installed.
+Tests for PyTorch, JAX, Lightning and Transformers are skipped when those are not installed.
 
 ## License
 

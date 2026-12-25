@@ -12,6 +12,8 @@ from .report import DRIFT, Finding
 VERSION = 1
 MAX_SEEN = 16
 
+GROWTH = 10  # an error this many times its baseline is drift
+
 Shape = tuple[int, ...]
 
 
@@ -29,11 +31,39 @@ class Field:
 
 
 @dataclass
+class Error:
+    """The worst size of one numerical error: while learning, and ever."""
+
+    learned: float
+    worst: float
+    floor: float
+    learning: int = 0
+
+    def outgrown_by(self, value: float) -> bool:
+        return value > GROWTH * max(self.learned, self.floor)
+
+
+@dataclass
 class Site:
     calls: int = 0
     learning: int = 1
     shape: Shape | None = None
     fields: dict[str, Field] = field(default_factory=dict)
+    errors: dict[str, Error] = field(default_factory=dict)
+
+    def observe_error(
+        self, name: str, key: str, value: float, floor: float, warmup: int
+    ) -> Finding | None:
+        """Record one numerical error; report it if it has outgrown the baseline."""
+        known = self.errors.get(key)
+        if known is None:
+            known = self.errors[key] = Error(value, value, floor, warmup)
+        known.worst = max(known.worst, value)
+        if known.learning > 0:
+            known.learning -= 1
+            known.learned = max(known.learned, value)
+            return None
+        return error_drift(name, key, known, value) if known.outgrown_by(value) else None
 
     def observe(
         self, name: str, shape: Shape, values: Mapping[str, tuple[Any, bool]]
@@ -78,6 +108,11 @@ class Site:
         return findings
 
 
+def error_drift(name: str, key: str, before: Error, value: float) -> Finding:
+    message = f"{key} was at most {before.learned:.2g}, now {value:.2g}"
+    return Finding(DRIFT, name, key, before.learned, value, message)
+
+
 def permutation_hint(before: Shape | None, now: Shape) -> str | None:
     if before is None or before == now or sorted(before) != sorted(now):
         return None
@@ -94,6 +129,10 @@ def dump(sites: Mapping[str, Site]) -> dict[str, Any]:
                 "fields": {
                     key: {"expect": f.expect, "stable": f.stable, "seen": f.seen}
                     for key, f in site.fields.items()
+                },
+                "errors": {
+                    key: {k: float(f"{getattr(e, k):.3g}") for k in ("learned", "worst", "floor")}
+                    for key, e in site.errors.items()
                 },
             }
             for name, site in sorted(sites.items())
@@ -113,6 +152,10 @@ def parse(data: Any) -> dict[str, Site]:
                 fields={
                     key: Field(f["expect"], f["stable"], list(f["seen"]))
                     for key, f in raw["fields"].items()
+                },
+                errors={
+                    key: Error(e["learned"], e["worst"], e["floor"])
+                    for key, e in raw.get("errors", {}).items()
                 },
             )
             for name, raw in data["sites"].items()
@@ -143,6 +186,11 @@ def diff(old: Mapping[str, Site], new: Mapping[str, Site]) -> list[Finding]:
             or "rank" not in before.fields
             or (ranks.seen == before.fields["rank"].seen)
         )
+        for key, level in after.errors.items():
+            old_level = before.errors.get(key)
+            if old_level is not None and level.worst > GROWTH * max(old_level.worst, level.floor):
+                was_worst = Error(old_level.worst, old_level.worst, old_level.floor)
+                findings.append(error_drift(name, key, was_worst, level.worst))
         for key, was in before.fields.items():
             now = after.fields.get(key)
             if now is None or not was.stable or (key.startswith("axis") and not same_rank):

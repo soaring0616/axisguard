@@ -43,4 +43,6 @@ def _show(sites: dict[str, baseline.Site]) -> int:
         for key, f in site.fields.items():
             seen = ", ".join(str(v) for v in f.seen)
             print(f"  {key:<8} {f.expect if f.stable else f'varies: {seen}'}")
+        for key, e in site.errors.items():
+            print(f"  {key:<16} at most {e.worst:.2g}")
     return 0

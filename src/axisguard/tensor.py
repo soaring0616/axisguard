@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 Signature = tuple[Any, Any, Any]
@@ -59,7 +59,7 @@ def leaves(x: Any, path: str = "", depth: int = 4) -> Iterator[tuple[str, Any]]:
     """Every tensor inside nested tuples, lists and dicts, with its path."""
     if is_tensor(x):
         yield path, x
-    elif depth and isinstance(x, dict):
+    elif depth and isinstance(x, Mapping):
         for key, value in x.items():
             yield from leaves(value, f"{path}[{key!r}]", depth - 1)
     elif depth and isinstance(x, (tuple, list)):
