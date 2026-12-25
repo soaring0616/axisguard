@@ -74,9 +74,10 @@ def _finite(xp: Any, named: dict[str, Any]) -> list[Measure]:
     return [Measure(f"finite {name}", math.nan, 0.0, 0.0) for name in bad]
 
 
-def _scale(xp: Any, x: Any) -> float:
-    """The largest magnitude, used to keep squares from overflowing."""
-    return (float(xp.abs(x).max()) if math.prod(x.shape) else 0.0) or 1.0
+def _scale(xp: Any, x: Any) -> Any:
+    """Each matrix's largest magnitude, used to keep squares inside the float range."""
+    largest = xp.amax(xp.abs(x).reshape((*x.shape[:-2], -1)), -1)
+    return xp.where(largest > 0, largest, xp.ones_like(largest))[..., None, None]
 
 
 def _norms(xp: Any, x: Any) -> Any:
@@ -133,13 +134,15 @@ def svd(
     bad = _finite(xp, {"A": a, "U": u, "S": s, "Vh": vh})
     if bad:
         return bad
+    if not math.prod(a.shape):
+        return []
     m, n = a.shape[-2:]
     k = s.shape[-1]
     u, v = u[..., :, :k], _adjoint(vh[..., :k, :])
     floor = rounding(eps, max(m, n))
     limit = floor if tol is None else tol
     scale = _scale(xp, a)
-    a, s = a / scale, (s / scale)[..., :, None]
+    a, s = a / scale, s[..., :, None] / scale
     size = _norms(xp, a)
 
     # A v = s u and A* u = s v hold for every singular triplet, however few are
@@ -164,6 +167,8 @@ def qr(a: Any, q: Any, r: Any, tol: float | None, probes: int) -> list[Measure]:
     bad = _finite(xp, {"A": a, "Q": q, "R": r})
     if bad:
         return bad
+    if not math.prod(a.shape):
+        return []
     floor = rounding(eps, max(a.shape[-2:]))
     limit = floor if tol is None else tol
     scale = _scale(xp, a)
@@ -183,8 +188,11 @@ def close(actual: Any, expected: Any, max_error: float | None) -> list[Measure]:
     bad = _finite(xp, {"actual": actual, "expected": expected})
     if bad:
         return bad
+    if not math.prod(expected.shape):
+        return []
+    actual, expected = actual.reshape(1, -1), expected.reshape(1, -1)
     scale = _scale(xp, expected)
-    actual, expected = actual.reshape(1, -1) / scale, expected.reshape(1, -1) / scale
+    actual, expected = actual / scale, expected / scale
     error = _worst(xp, _norms(xp, actual - expected), _norms(xp, expected))
     return [Measure("error", error, max_error, rounding(eps, 1))]
 
@@ -235,12 +243,14 @@ def cov(c: Any, tol: float | None) -> list[Measure]:
     bad = _finite(xp, {"C": c})
     if bad:
         return bad
+    if not math.prod(c.shape):
+        return []
     floor = rounding(eps, c.shape[-1])
     limit = floor if tol is None else tol
     c = c / _scale(xp, c)
     values = xp.linalg.eigvalsh((c + _adjoint(c)) / 2)
-    lowest, highest = values[..., 0], xp.abs(values).max()
+    lowest = _worst(xp, -values[..., 0], xp.amax(xp.abs(values), -1))
     return [
         Measure("asymmetry", _worst(xp, _norms(xp, c - _adjoint(c)), _norms(xp, c)), limit, floor),
-        Measure("negative", max(0.0, -float(lowest.min()) / (float(highest) or 1.0)), limit, floor),
+        Measure("negative", max(0.0, lowest), limit, floor),
     ]

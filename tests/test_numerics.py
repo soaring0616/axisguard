@@ -234,3 +234,25 @@ def test_wrong_inputs(g):
         g.check_prob([0.5, 0.5])
     with pytest.raises(ValueError, match="shapes differ"):
         g.check_close(np.ones(2), np.ones(3))
+
+
+def test_small_matrices_in_a_batch_are_not_hidden_by_large_ones(g, lib):
+    array, linalg = lib
+    a = array(np.stack([normal(6, 4) * np.float32(1e-15), normal(6, 4) * np.float32(1e15)]))
+    u, s, vh = linalg.svd(a, full_matrices=False)
+    g.check_svd(a, u, s, vh)
+    q, r = linalg.qr(a)
+    g.check_qr(a, q, r)
+    wrong = array(np.array([[0.5], [1.0]], "float32"))  # spoils only the small one
+    with pytest.raises(AxisError):
+        g.check_svd(a, u, s * wrong, vh)
+    with pytest.raises(AxisError):
+        g.check_qr(a, q, r * wrong[..., None])
+    with pytest.raises(AxisError):
+        g.check_cov(array(np.stack([np.diag([1e-15, -1e-15]), np.eye(2) * 1e15]).astype("f4")))
+
+
+def test_empty(g, lib):
+    array, _ = lib
+    empty = array(np.zeros((0, 0), "float32"))
+    assert g.check_cov(empty) == g.check_close(empty, empty) == g.check_prob(empty) == {}
