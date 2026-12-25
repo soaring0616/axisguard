@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "axisguard"
+version = "0.1.0"
+description = "A runtime tensor boundary guard with no required dependencies."
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+classifiers = [
+    "Framework :: Pytest",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-xdist", "numpy", "mypy", "ruff"]
+
+[project.scripts]
+axisguard = "axisguard.cli:main"
+
+[project.entry-points.pytest11]
+axisguard = "axisguard.pytest_plugin"
+
+[project.urls]
+Repository = "https://github.com/soaring0616/axisguard"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+axisguard = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["FA100", "BLE001"]
+
+[tool.mypy]
+files = ["src"]
+strict = true
