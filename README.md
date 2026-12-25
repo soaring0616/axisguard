@@ -6,7 +6,7 @@ A runtime tensor boundary guard with low-overhead dependencies. It observes real
 - **Mismatch**: a tensor breaks its declared spec: wrong rank, size, dtype, device or structure.
 - **Conflict**: one named axis has two different sizes within a single call.
 
-The core imports only the standard library. Anything with `.shape` and `.dtype` works; it is tested with NumPy, PyTorch (2.0 or later for `watch`) and JAX. Python 3.9 or later.
+The core imports only the standard library. Anything with `.shape` and `.dtype` works; it is tested with NumPy, PyTorch (2.0 or later for `watch`) and JAX. Python 3.10 or later.
 
 ```sh
 pip install -e .

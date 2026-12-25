@@ -18,12 +18,11 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Union
 
 _NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")
 _RESERVED = {"rank", "dtype", "device", "site"}  # baseline fields of the same name
 
-Size = Union[int, tuple[int, ...]]
+Size = int | tuple[int, ...]
 
 
 class SpecError(ValueError):

@@ -32,7 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -54,7 +54,7 @@ jobs:
             install: torch --index-url https://download.pytorch.org/whl/cpu
             tests: tests/test_torch.py
           - name: torch 2.0 (oldest supported)
-            python: "3.9"
+            python: "3.10"
             install: "'torch==2.0.*' 'numpy<2' --extra-index-url https://download.pytorch.org/whl/cpu"
             tests: tests/test_torch.py
           - name: jax latest

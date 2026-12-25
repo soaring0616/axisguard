@@ -2,7 +2,7 @@ import asyncio
 import pickle
 import threading
 import warnings
-from typing import Annotated, Optional
+from typing import Annotated
 
 import numpy as np
 import pytest
@@ -123,7 +123,7 @@ def test_nested_structures(g):
 def test_annotations(g):
     @g.guard
     def f(
-        x: Annotated[np.ndarray, "b d"], m: Optional[Annotated[np.ndarray, "b"]] = None
+        x: Annotated[np.ndarray, "b d"], m: Annotated[np.ndarray, "b"] | None = None
     ) -> Annotated[np.ndarray, "b"]:
         return x[:, 0]
 

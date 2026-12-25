@@ -7,7 +7,7 @@ name = "axisguard"
 version = "0.1.0"
 description = "A runtime tensor boundary guard with no required dependencies."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 classifiers = [
@@ -42,7 +42,7 @@ pythonpath = ["src"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py39"
+target-version = "py310"
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["FA100", "BLE001"]

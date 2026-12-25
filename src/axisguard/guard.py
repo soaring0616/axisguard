@@ -11,16 +11,14 @@ import sys
 import threading
 import typing
 import warnings
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
 from fnmatch import fnmatchcase
 from typing import (
     Any,
-    Callable,
     TypeVar,
-    Union,
 )
 
 from . import baseline
@@ -32,7 +30,7 @@ from .tensor import Signature, is_tensor, leaves, signature
 
 F = TypeVar("F", bound=Callable[..., Any])
 T = TypeVar("T")
-Action = Union[str, Callable[[Finding], None]]
+Action = str | Callable[[Finding], None]
 
 ACTIONS = ("raise", "warn", "log", "record")
 CACHE_LIMIT = 512
