@@ -7,6 +7,7 @@ from typing import Annotated
 import numpy as np
 import pytest
 
+import axisguard
 from axisguard import AxisError, AxisWarning, Guard, SpecError, spec
 
 
@@ -347,7 +348,6 @@ def test_threads(g):
 
 
 def test_environment(monkeypatch):
-    import axisguard
 
     monkeypatch.setenv("AXISGUARD", "off")
     assert not axisguard._from_env().enabled
@@ -355,3 +355,59 @@ def test_environment(monkeypatch):
     monkeypatch.setenv("AXISGUARD_DRIFT", "raise")
     guard = axisguard._from_env()
     assert (guard.on_mismatch, guard.on_drift) == ("log", "raise")
+
+
+def test_sampling_covers_inline_checks_as_a_whole():
+    g = Guard(on_drift="record", every=2)
+    checked = []
+
+    @g.guard(x="n d")
+    def inner(x):
+        g.check(x, "n d", name=f"inner{len(x)}")
+        g.check(z(2 * len(x)), "n*2", name="double")  # needs n from the signature
+        checked.append(len(x))
+
+    @g.guard(x="n d")
+    def outer(x):
+        inner(z(7, 3))
+        inner(z(8, 3))  # not sampled; must not see outer's n
+
+    for _ in range(4):
+        outer(z(2, 3))
+    assert len(checked) == 8
+    assert g.report().ok
+    assert g._sites["inner7"].calls == 4 and "inner8" not in g._sites
+
+
+def test_sampling_in_async_functions_and_scopes():
+    g = Guard(every=2)
+
+    @g.guard(x="n")
+    async def f(x):
+        g.check(z(5), "n", name="i")  # wrong whenever it is checked
+
+    with pytest.raises(AxisError):
+        asyncio.run(f(z(3)))
+    asyncio.run(f(z(3)))
+
+    failures = 0
+    for _ in range(4):
+        with g.scope(n=3):
+            try:
+                g.check(z(5), "n", name="s")
+            except AxisError:
+                failures += 1
+    assert failures == 2
+
+
+def test_sizes(g):
+    assert axisguard.sizes(z(2, 3, 4), "~b t 4") == {"b": 2, "t": 3}
+    assert axisguard.sizes(z(2, 3, 4), "*batch d") == {"batch": (2, 3), "d": 4}
+    with g.scope(b=9), axisguard.disabled():  # settings and scopes do not matter
+        assert axisguard.sizes(z(2, 4), "b b*2") == {"b": 2}
+    with pytest.raises(AxisError, match="rank"):
+        axisguard.sizes(z(2), "b t")
+    with pytest.raises(SpecError, match="unbound"):
+        axisguard.sizes(z(2), "b*2")
+    with pytest.raises(TypeError):
+        axisguard.sizes([1], "b")

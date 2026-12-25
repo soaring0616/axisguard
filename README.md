@@ -10,7 +10,7 @@ A runtime tensor boundary guard with low-overhead dependencies. It observes real
 The core imports only the standard library. Anything with `.shape` and `.dtype` works; it is tested with NumPy, PyTorch (2.0 or later for `watch`) and JAX. Python 3.10 or later.
 
 ```sh
-pip install -e .
+pip install axisguard
 ```
 
 ## Guard a function
@@ -31,6 +31,8 @@ shape (2, 16, 7) (hint: axes in order (0, 2, 1) would fit 'b s d'; they may be t
 ```
 
 A bare `@ag.guard` reads hints such as `x: Annotated[Tensor, "b t d"]`. For nested values, nest the specs: `batch={"ids": "b t"}`, `returns=("b t d", None)`. `None` means "not checked". Async functions work; generators do not.
+
+To read sizes by name, use `ag.sizes(x, "b t d")["t"]`. It works whether or not the guard is on.
 
 | Token | Meaning |
 |---|---|
@@ -145,7 +147,7 @@ ag.configure(on_mismatch="raise", on_drift="warn", warmup=1, every=1)  # the def
 ```
 
 - Actions are `raise`, `warn`, `log`, `record` (only in `ag.report()`) or a function taking a `Finding`. `warn` and `log` speak once per distinct problem; `count` in the report has the total. `on_mismatch` also covers conflicts, and `on_numeric` (default `warn`) covers numerical errors.
-- `every=100` checks one call in 100.
+- `every=100` checks one call in 100. Inline checks inside a guarded function are sampled together with it.
 - `ag.disabled()` is a context manager that turns everything off.
 - `AXISGUARD=off|raise|warn|log|record` and `AXISGUARD_DRIFT` / `AXISGUARD_NUMERIC=raise|warn|log|record` set the starting values from the environment.
 - `ag.Guard(...)` makes an independent guard with the same methods.
@@ -159,8 +161,12 @@ Signatures already found clean are cached, so a repeated shape costs a lookup. A
 | `guard`, two arguments and a return | 2.0 us |
 | `observe` | 0.24 us |
 | `check` | 3.3 us |
-| `guard` with `every=100` | 0.18 us |
+| `guard` with `every=100` | 0.25 us |
 | `guard`, disabled | 0.04 us |
+
+## Compared with other packages
+
+If all you need is to declare shapes and check them, established packages do that well: [jaxtyping](https://github.com/patrick-kidger/jaxtyping) in type annotations, [tensorguard](https://github.com/Michedev/tensorguard) with inline templates. Axisguard also checks declared shapes, but its focus is on what a declaration misses: tensors that change between calls, runs or machines, and results that have the right shape and the wrong numbers.
 
 ## Limits
 

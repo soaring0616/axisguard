@@ -10,7 +10,7 @@ and numerical errors, apart from off.
 
 import os as _os
 
-from .guard import Guard, Watch
+from .guard import Guard, Watch, sizes
 from .report import CONFLICT, DRIFT, MISMATCH, NUMERIC, AxisError, AxisWarning, Finding, Report
 from .spec import Spec, SpecError, spec
 
@@ -52,5 +52,5 @@ load = default.load
 __all__ = [
     "CONFLICT", "DRIFT", "MISMATCH", "NUMERIC", "AxisError", "AxisWarning", "Finding", "Guard", "Report",
     "Spec", "SpecError", "Watch", "batches", "check", "check_close", "check_cov", "check_cp", "check_prob", "check_qr", "check_svd", "check_tucker", "compare", "configure", "default", "disabled", "guard", "load",
-    "observe", "report", "reset", "save", "scope", "spec", "watch",
+    "observe", "report", "reset", "save", "scope", "sizes", "spec", "watch",
 ]  # fmt: skip

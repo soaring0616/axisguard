@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 import json
@@ -25,7 +26,7 @@ from typing import (
 from . import baseline, numerics
 from .matching import Pending, match, observed_values, settle
 from .report import DRIFT, MISMATCH, NUMERIC, AxisError, AxisWarning, Finding, Report
-from .spec import Bindings, Spec, SpecError
+from .spec import Bindings, Size, Spec, SpecError
 from .spec import spec as make_spec
 from .tensor import Signature, is_tensor, leaves, signature
 
@@ -39,6 +40,8 @@ CACHE_LIMIT = 8192
 log = logging.getLogger("axisguard")
 _scope: ContextVar[Bindings | None] = ContextVar("axisguard_scope", default=None)
 _MISSING = object()
+# The scope of a call that was not sampled: inline checks inside it are skipped too.
+_SKIPPED: Bindings = {}
 _PACKAGE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -51,7 +54,8 @@ class Guard:
     "warn" and "log" speak once per distinct problem; the others act each time.
 
     ``warmup`` is how many observations a site learns from before it can drift.
-    ``every`` checks only one call in N at each decorated function or site.
+    ``every`` checks only one call in N at each decorated function or site. Inline
+    checks inside a decorated function or ``scope()`` are sampled together with it.
     """
 
     def __init__(
@@ -142,8 +146,12 @@ class Guard:
     @contextmanager
     def scope(self, **sizes: int) -> Iterator[None]:
         """Share axis names between the inline checks inside a ``with`` block."""
-        bindings: Bindings = dict(_scope.get() or {})
-        bindings.update({name: (size, "scope()") for name, size in sizes.items()})
+        outer = _scope.get()
+        if outer is _SKIPPED or not self._due(f"scope {_caller()}" if self.every > 1 else ""):
+            bindings = _SKIPPED
+        else:
+            bindings = dict(outer or {})
+            bindings.update({name: (size, "scope()") for name, size in sizes.items()})
         token = _scope.set(bindings)
         try:
             yield
@@ -198,14 +206,14 @@ class Guard:
 
         Inside a guarded function or ``scope()``, axis names are shared with it.
         """
-        if not self.enabled:
+        shared = _scope.get()
+        if not self.enabled or shared is _SKIPPED:
             return tensor
         if name is None:
             name = _caller()
-        if not self._due(name):
+        if shared is None and not self._due(name):  # otherwise the scope was sampled as a whole
             return tensor
         parsed = _as_spec(spec)
-        shared = _scope.get()
         bindings: Bindings = dict(shared or {})
         pending: list[Pending] = []
         findings, seen = self._match(name, parsed, tensor, bindings, pending)
@@ -569,8 +577,14 @@ class Guard:
 
             @functools.wraps(fn)
             async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-                if not self.enabled or not self._due(label):
+                if not self.enabled:
                     return await fn(*args, **kwargs)
+                if not self._due(label):
+                    token = _scope.set(_SKIPPED)
+                    try:
+                        return await fn(*args, **kwargs)
+                    finally:
+                        _scope.reset(token)
                 key, bindings = call.enter(args, kwargs)
                 token = _scope.set(bindings)
                 try:
@@ -584,8 +598,14 @@ class Guard:
 
         @functools.wraps(fn)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            if not self.enabled or not self._due(label):
+            if not self.enabled:
                 return fn(*args, **kwargs)
+            if not self._due(label):
+                token = _scope.set(_SKIPPED)
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    _scope.reset(token)
             key, bindings = call.enter(args, kwargs)
             token = _scope.set(bindings)
             try:
@@ -651,6 +671,26 @@ class _Call:
                 owner._remember(key, (sites, dict(bindings)))
         owner._emit(findings)
         return key, bindings
+
+
+def sizes(tensor: Any, spec: str | Spec) -> dict[str, Size]:
+    """The sizes of the named axes: ``sizes(x, "b t d")["t"]``.
+
+    A tensor that does not fit raises :class:`AxisError`. This depends on neither
+    the guard's settings nor its scope, so the program can rely on the result.
+    """
+    parsed = _as_spec(spec)
+    if not is_tensor(tensor):
+        raise TypeError(f"sizes() needs a tensor, got {type(tensor).__name__}")
+    bindings: Bindings = {}
+    pending: list[Pending] = []
+    findings = match("sizes()", parsed, signature(tensor), bindings, pending)
+    late, unbound = settle(pending, bindings)
+    if findings or late:
+        raise AxisError(findings + late)
+    if unbound:
+        raise SpecError(f"'{parsed}' uses unbound axes: {', '.join(unbound)}")
+    return {name: bound[0] for name, bound in bindings.items()}
 
 
 class Watch:
@@ -829,7 +869,9 @@ def _spec_from_hint(hint: Any) -> Spec | None:
 def _caller() -> str:
     """file:line of the nearest frame outside this package."""
     frame = sys._getframe(1)
-    while frame.f_back is not None and _is_own(frame.f_code.co_filename):
+    while frame.f_back is not None and (
+        _is_own(frame.f_code.co_filename) or frame.f_code.co_filename == contextlib.__file__
+    ):
         frame = frame.f_back
     return f"{os.path.basename(frame.f_code.co_filename)}:{frame.f_lineno}"
 
